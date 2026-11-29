@@ -37,6 +37,23 @@
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
 
+    <!-- 接续原上报：审批端按原申请号查不到实际草稿时可凭原请求继续处理一次 -->
+    <section v-if="canResume" class="resume-bar" data-testid="resume-panel">
+      <span class="resume-hint">
+        按原申请号未找到可办理的审批草稿，可凭原上报请求继续处理一次：
+      </span>
+      <button
+        class="btn"
+        data-testid="resume-dispatch"
+        type="button"
+        :disabled="resuming"
+        @click="resumeOriginalDispatch"
+      >
+        {{ resuming ? '接续中…' : '接续原上报' }}
+      </button>
+      <span v-if="resumeMessage" class="resume-msg" data-testid="resume-message">{{ resumeMessage }}</span>
+    </section>
+
     <table class="data-table">
       <thead>
         <tr>
@@ -60,6 +77,13 @@
             >
               {{ action }}
             </button>
+            <span
+              v-if="row['派发编号']"
+              class="dispatch-no"
+              :data-testid="`dispatch-${row.id}`"
+            >
+              派发编号：{{ row['派发编号'] }}
+            </span>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -112,22 +136,27 @@
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="displayError" class="error-text">{{ displayError }}</span>
     </footer>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 
+import { moduleMeta } from '@/api/backend-service'
 import {
-  createEntry,
-  downloadEntries,
-  listEntries,
-  moduleMeta,
-  runAction as applyAction,
-  loadOverview,
-} from '@/api/backend-service'
+  useEntryAction,
+  useEntryCreate,
+  useEntryExport,
+  useEntryQuery,
+} from '@/composables/useEntryOps'
+import {
+  clearIntent,
+  findIntent,
+  newRequestId,
+  saveIntent,
+} from '@/data/dispatch-intent'
 import type { EntryRow } from '@/data/types'
 
 // 跨模块联动关系映射
@@ -144,7 +173,7 @@ const CROSS_FLOW_MAP: Record<string, { label: string; targets: Array<{ key: stri
     label: '审批通过后触发合同和抵押物关联',
     targets: [
       { key: 'contract', name: '合同签订', desc: '审批通过后自动创建合同' },
-      { key: 'collateral', name: '抵押物管理', desc: '审批通过后关联抵押物' },
+      { key: 'collateral', name: '抵押物管理', desc: '审批通过后自动关联抵押物' },
     ],
   },
   contract: {
@@ -162,35 +191,69 @@ const CROSS_FLOW_MAP: Record<string, { label: string; targets: Array<{ key: stri
 }
 
 const props = defineProps<{ moduleKey: string }>()
-const meta = moduleMeta(props.moduleKey)
-const rows = ref<EntryRow[]>([])
-const total = ref(0)
-const errorMessage = ref('')
+const meta = computed(() => moduleMeta(props.moduleKey))
 const filters = ref<Record<string, string>>({})
-const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
-const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+
+// 查询结果归属：起始业务模块 + 本次查询条件；迟到结果不会落地。
+const query = useEntryQuery(() => ({ module: props.moduleKey, filters: filters.value }))
+const rows = query.rows
+const total = query.total
+const exporter = useEntryExport()
+const create = useEntryCreate()
+const actions = useEntryAction()
+const creating = create.creating
+
+const filterFields = computed(() => meta.value.fields.slice(0, 3))
+
+const displayError = computed(
+  () => query.errorMessage.value || create.errorMessage.value || exporter.errorMessage.value,
+)
+
 const stats = computed(() => [
-  { label: meta.metrics[0], value: total.value },
-  { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
+  { label: meta.value.metrics[0], value: total.value },
   {
-    label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === meta.statuses[meta.statuses.length - 1]).length,
+    label: meta.value.metrics[1],
+    value: rows.value.filter((row) => row.status === meta.value.statuses[1]).length,
+  },
+  {
+    label: meta.value.metrics[2],
+    value: rows.value.filter(
+      (row) => row.status === meta.value.statuses[meta.value.statuses.length - 1],
+    ).length,
   },
 ])
 const statusSummary = computed(() =>
-  meta.statuses.map((status) => ({
+  meta.value.statuses.map((status) => ({
     status,
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
 
+// 接续原上报：只在审批台、按原申请号没查到可办理草稿时出现。
+// 用「已提交的查询条件」判断，而不是输入框里尚未查询的内容。
+const resuming = ref(false)
+const resumeMessage = ref('')
+const resumeApplication = computed(
+  () => query.activeScope.value.filters['关联申请']?.trim() ?? '',
+)
+const canResume = computed(() => {
+  if (props.moduleKey !== 'approval') return false
+  if (!resumeApplication.value) return false
+  // 已按该申请号查到待办理（草稿）的审批单，就不需要接续。
+  return !rows.value.some(
+    (row) =>
+      String(row['关联申请'] ?? '') === resumeApplication.value
+      && String(row.status) === '草稿',
+  )
+})
+
 // 跨模块联动数据
 const crossFlowData = computed(() => {
   const flow = CROSS_FLOW_MAP[props.moduleKey]
   if (!flow) return { tips: [], targets: [], fromLabel: '' }
-  const fromLabel = `${meta.name} → ${flow.label}`
+  const fromLabel = `${meta.value.name} → ${flow.label}`
   return {
     fromLabel,
     tips: [
@@ -210,69 +273,109 @@ const crossFlowData = computed(() => {
         }).length,
       },
     ],
-    targets: flow.targets.map((t) => ({
-      ...t,
+    targets: flow.targets.map((target) => ({
+      ...target,
       count: 0, // 实际数量需通过API查询
     })),
   }
 })
 
+/**
+ * 动作归属：动作只落在发起它的模块上（由后端按请求的模块 key 分派）。
+ * 审批端只办理确已生成的审批单；风评原任务未确认时不会以审批待办身份出现，
+ * 这条约束由后端派发台账保证，按钮清单与既有行为保持原样。
+ */
+
 function resetFilters() {
   filters.value = {}
+  query.reset()
   void reload()
 }
 
 async function exportRows() {
-  errorMessage.value = ''
-  try {
-    await downloadEntries(meta.key, filters.value)
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '导出失败'
-  }
+  await exporter.exportRows(meta.value.key, filters.value)
 }
 
 function openCreate() {
-  createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
-  errorMessage.value = ''
+  createValues.value = Object.fromEntries(meta.value.fields.map((field) => [field, '']))
   showCreate.value = true
 }
 
 async function submitCreate() {
-  creating.value = true
-  errorMessage.value = ''
-  try {
-    const result = await createEntry(meta.key, createValues.value)
-    if (!result.ok) throw new Error(result.message)
-    showCreate.value = false
-    await reload()
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '登记失败'
-  } finally {
-    creating.value = false
-  }
+  const result = await create.submit(meta.value.key, createValues.value)
+  if (!result.ok) return
+  showCreate.value = false
+  await reload()
 }
 
 async function runAction(action: string, row: EntryRow) {
-  errorMessage.value = ''
+  const module = meta.value.key
+  // 风评「上报审批」在请求发出前先落盘意图，迟到/并发时凭同一请求号接续。
+  const requestId = module === 'risk_assess' && action === '上报审批'
+    ? ensureReportIntent(row)
+    : undefined
+  const result = await actions.dispatch(module, Number(row.id), action, {
+    filters: filters.value,
+    requestId,
+    onSuccess: () => {
+      if (requestId) clearIntent(requestId)
+    },
+  })
+  if (result) await reload()
+}
+
+/** 上报意图：同一风险单复用已有请求号，避免重复上报开出多份审批。 */
+function ensureReportIntent(row: EntryRow): string {
+  const application = String(row['关联申请'] ?? '')
+  const existing = findIntent(application)
+  if (existing && existing.riskId === Number(row.id)) return existing.requestId
+  const intent = {
+    requestId: newRequestId(),
+    module: 'risk_assess' as const,
+    riskId: Number(row.id),
+    application,
+    createdAt: Date.now(),
+  }
+  saveIntent(intent)
+  return intent.requestId
+}
+
+/** 接续原上报：凭原请求号从风评侧取回同一实际派发的审批草稿。 */
+async function resumeOriginalDispatch() {
+  resuming.value = true
+  resumeMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
-    if (!result.ok) throw new Error(result.message)
+    const intent = findIntent(resumeApplication.value)
+    if (!intent) throw new Error('找不到该申请号的原上报请求，无法接续')
+    const result = await actions.resume(intent.riskId, intent.requestId)
+    if (!result) throw new Error(actions.errorMessage.value || '接续失败')
+    resumeMessage.value = result.message
+    clearIntent(intent.requestId)
+    // 接续成功后按同一条件重新查询，确认审批草稿已出现。
     await reload()
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+    resumeMessage.value = error instanceof Error ? error.message : '接续失败'
+  } finally {
+    resuming.value = false
   }
 }
 
 async function reload() {
-  errorMessage.value = ''
-  try {
-    const payload = await listEntries(meta.key, filters.value)
-    rows.value = payload.items
-    total.value = payload.total
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
-  }
+  // 查询条件按当前输入提交；输入未变时等同刷新当前页。
+  return query.reload(filters.value)
 }
+
+watch(
+  () => props.moduleKey,
+  () => {
+    // 切换模块：作废旧查询、清空旧结果，再按新模块重新查询。
+    filters.value = {}
+    query.reset()
+    showCreate.value = false
+    resumeMessage.value = ''
+    void reload()
+  },
+)
 
 onMounted(reload)
 </script>

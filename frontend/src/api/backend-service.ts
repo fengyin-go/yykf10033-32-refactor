@@ -29,10 +29,23 @@ export async function runAction(
   key: string,
   id: number,
   action: string,
+  requestId?: string,
 ): Promise<ActionResult> {
   const response = await request(`/api/${key}/${id}/actions`, {
     method: 'POST',
-    body: JSON.stringify({ action }),
+    body: JSON.stringify(requestId ? { action, requestId } : { action }),
+  })
+  return await response.json()
+}
+
+/** 接续原上报：凭原请求号/原上报单号取回同一实际派发的审批草稿。 */
+export async function resumeDispatch(
+  riskId: number,
+  requestId?: string,
+): Promise<ActionResult> {
+  const response = await request(`/api/risk_assess/${riskId}/dispatch`, {
+    method: 'POST',
+    body: JSON.stringify(requestId ? { requestId } : {}),
   })
   return await response.json()
 }

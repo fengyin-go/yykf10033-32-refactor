@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from app.seed import SEED_ROWS
@@ -14,6 +15,11 @@ class Store:
         self._tables: dict[str, list[dict[str, Any]]] = {
             name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
         }
+        # 审批派发台账：不是业务模块，不出现在概览和资源路由里。
+        # 每个 Store 实例各有一份，测试重载 Store 时会跟着重置。
+        self.dispatches: list[dict[str, Any]] = []
+        # 派发是「先查后建」的复合动作，必须有锁才能挡住并发确认。
+        self.dispatch_lock = threading.RLock()
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)

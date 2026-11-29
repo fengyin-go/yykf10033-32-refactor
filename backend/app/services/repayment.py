@@ -16,7 +16,12 @@ class RepaymentService(BaseModuleService):
     ACTION_RULES = {"核对逾期": "已核对", "发起催收": "已核对", "标记结清": "已结清"}
     NEGATIVE_ACTIONS = []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        request_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
         entry = self.get_entry(entry_id)
         if entry is None:
             return None, f"还款记录 {entry_id} 不存在或已归档"
@@ -39,5 +44,5 @@ class RepaymentService(BaseModuleService):
                 entry["pending"] = False
                 entry["abnormal"] = False
                 return entry, "还款记录已核对"
-        result = super().run_action(entry_id, action)
+        result = super().run_action(entry_id, action, request_id)
         return result

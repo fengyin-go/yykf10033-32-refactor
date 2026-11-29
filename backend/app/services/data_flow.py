@@ -61,24 +61,99 @@ def flow_01_apply_to_risk_assess(application_id: int) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# Flow-02: 风险评估复核通过后自动创建审批流程
+# 派发台账：风评上报与审批草稿之间的一对一派发关系
 # ---------------------------------------------------------------------------
-def flow_02_risk_to_approval(risk_id: int) -> dict[str, Any] | None:
-    """风险评估(risk_assess)「已复核」后自动创建审批流程(approval)草稿。
+# 上报确认是「查重 -> 建草稿 -> 记派发」的复合动作。台账放在 store 上而不是
+# 业务表里：它不属于任何业务模块，不参与列表筛选，也不出现在运营概览中。
+# 并发确认共用 store.dispatch_lock，保证同一份上报只会派发出一份可办理的审批。
 
-    触发条件：risk_assess 状态变更为"已复核"。
-    执行步骤：
-      1. 读取风险评估记录，获取关联申请信息。
-      2. 在 approval 表创建一条"草稿"状态审批记录，关联风险评估。
-    返回：创建的审批记录，若风险评估不存在则返回 None。
-    """
-    risk = _get_store().find("risk_assess", risk_id)
-    if risk is None:
-        return None
+DISPATCH_SOURCE = "risk_assess"
+
+
+def _dispatches() -> list[dict[str, Any]]:
+    return _get_store().dispatches
+
+
+def _find_dispatch(risk_id: int, request_id: str | None = None) -> dict[str, Any] | None:
+    """按请求号或原上报单号找派发台账；请求号优先，便于迟到确认精确接续。"""
+    if request_id:
+        for dispatch in _dispatches():
+            if request_id in _dispatch_requests(dispatch):
+                return dispatch
+    for dispatch in _dispatches():
+        if (dispatch.get("source_module") == DISPATCH_SOURCE
+                and int(dispatch.get("source_id", 0)) == int(risk_id)):
+            return dispatch
+    return None
+
+
+def _dispatch_requests(dispatch: dict[str, Any]) -> list[str]:
+    requested = dispatch.get("request_ids")
+    if isinstance(requested, list):
+        return [str(item) for item in requested]
+    single = dispatch.get("request_id")
+    return [str(single)] if single else []
+
+
+def _remember_request(dispatch: dict[str, Any], request_id: str | None) -> None:
+    if not request_id:
+        return
+    request_ids = _dispatch_requests(dispatch)
+    if request_id not in request_ids:
+        request_ids.append(request_id)
+    dispatch["request_ids"] = request_ids
+
+
+def _find_dispatch_by_approval(approval_id: int) -> dict[str, Any] | None:
+    for dispatch in _dispatches():
+        if int(dispatch.get("approval_id") or 0) == int(approval_id):
+            return dispatch
+    return None
+
+
+def _find_reusable_dispatch(linked_app: str, risk_id: int) -> dict[str, Any] | None:
+    """同一申请号下仍可办理的派发：重复上报时接续它，而不是再开一份。"""
+    for dispatch in _dispatches():
+        if dispatch.get("source_id") == risk_id:
+            continue
+        if str(dispatch.get("application", "")) != str(linked_app):
+            continue
+        approval = _get_store().find("approval", int(dispatch.get("approval_id") or 0))
+        if approval is None:
+            continue
+        if approval.get("status") == "草稿" and approval.get("pending"):
+            return dispatch
+    return None
+
+
+def _next_dispatch_no() -> str:
+    used = 0
+    for dispatch in _dispatches():
+        text = str(dispatch.get("dispatch_no", ""))
+        try:
+            used = max(used, int(text.rsplit("-", 1)[-1]))
+        except (TypeError, ValueError):
+            continue
+    return f"DSP-{used + 1:04d}"
+
+
+def _stamp_receipt(risk: dict[str, Any], dispatch: dict[str, Any],
+                   approval: dict[str, Any]) -> None:
+    """把派发回执同时写到风评原任务和审批待办，两边看到同一个派发编号。"""
+    dispatch_no = str(dispatch["dispatch_no"])
+    risk["派发编号"] = dispatch_no
+    risk["派发审批单"] = approval.get("id")
+    risk["派发状态"] = "已派发"
+    approval["派发编号"] = dispatch_no
+    approval["来源评估单"] = dispatch.get("source_id")
+    approval["派发来源"] = f"风险评估#{dispatch.get('source_id')}"
+
+
+def _build_approval_entry(risk_id: int, risk: dict[str, Any],
+                          dispatch_no: str) -> dict[str, Any]:
     linked_app = risk.get("关联申请", "")
     score = risk.get("信用评分", "N/A")
-    rows = _get_store().rows("approval")
-    entry = {
+    return {
         "id": _next_id("approval"),
         "status": "草稿",
         "pending": True,
@@ -91,9 +166,77 @@ def flow_02_risk_to_approval(risk_id: int) -> dict[str, Any] | None:
         "审批结果": "待审批",
         "下一节点": "终审节点",
         "备注说明": f"由风险评估#{risk_id}复核通过自动触发",
+        "派发编号": dispatch_no,
+        "来源评估单": risk_id,
+        "派发来源": f"风险评估#{risk_id}",
     }
-    rows.append(entry)
-    return entry
+
+
+# ---------------------------------------------------------------------------
+# Flow-02: 风险评估复核通过后自动创建审批流程
+# ---------------------------------------------------------------------------
+def flow_02_risk_to_approval(
+    risk_id: int,
+    request_id: str | None = None,
+) -> dict[str, Any] | None:
+    """风险评估(risk_assess)「已复核」后自动创建审批流程(approval)草稿。
+
+    触发条件：risk_assess 状态变更为"已复核"（复核评估或上报审批）。
+    执行步骤：
+      1. 读取风险评估记录，获取关联申请信息。
+      2. 若这份上报已有派发台账，直接接续原派发，不重复建草稿。
+      3. 否则在 approval 表创建一条"草稿"状态审批记录并登记派发编号。
+    返回：可办理的审批记录，若风险评估不存在则返回 None。
+    """
+    store = _get_store()
+    with store.dispatch_lock:
+        risk = store.find("risk_assess", risk_id)
+        if risk is None:
+            return None
+
+        # 1. 这份上报已经确认过（同一请求号或同一风险单）：接续同一实际派发。
+        dispatch = _find_dispatch(risk_id, request_id)
+        if dispatch is not None:
+            approval = store.find("approval", int(dispatch.get("approval_id") or 0))
+            if approval is None:
+                # 派发还在、草稿缺失：沿用原派发编号补建，不新开派发。
+                approval = _build_approval_entry(
+                    risk_id, risk, str(dispatch["dispatch_no"]))
+                store.rows("approval").append(approval)
+                dispatch["approval_id"] = approval["id"]
+                dispatch["status"] = "已生成"
+            _remember_request(dispatch, request_id)
+            _stamp_receipt(risk, dispatch, approval)
+            return approval
+
+        # 2. 同一申请号已有可办理的派发草稿：接续它，避免两份审批。
+        reusable = _find_reusable_dispatch(str(risk.get("关联申请", "")), risk_id)
+        if reusable is not None:
+            approval = store.find("approval", int(reusable.get("approval_id") or 0))
+            if approval is not None:
+                _remember_request(reusable, request_id)
+                _stamp_receipt(risk, reusable, approval)
+                return approval
+
+        # 3. 先落派发责任，再建审批草稿；任一步失败都可凭台账接续原提交。
+        dispatch = {
+            "dispatch_no": _next_dispatch_no(),
+            "source_module": DISPATCH_SOURCE,
+            "source_id": risk_id,
+            "application": risk.get("关联申请", ""),
+            "approval_id": None,
+            "status": "待生成",
+            "request_id": request_id,
+            "request_ids": [request_id] if request_id else [],
+            "created_at": _today(),
+        }
+        _dispatches().append(dispatch)
+        approval = _build_approval_entry(risk_id, risk, str(dispatch["dispatch_no"]))
+        store.rows("approval").append(approval)
+        dispatch["approval_id"] = approval["id"]
+        dispatch["status"] = "已生成"
+        _stamp_receipt(risk, dispatch, approval)
+        return approval
 
 
 # ---------------------------------------------------------------------------
@@ -357,13 +500,22 @@ DATA_FLOW_REGISTRY: dict[tuple[str, str], Any] = {
 }
 
 
-def run_flow_for_action(module: str, entry_id: int, new_status: str) -> list[dict[str, Any]]:
+def run_flow_for_action(
+    module: str,
+    entry_id: int,
+    new_status: str,
+    request_id: str | None = None,
+) -> list[dict[str, Any]]:
     """执行与模块、新状态匹配的所有数据流，返回各流产物列表。"""
     results: list[dict[str, Any]] = []
     key = (module, new_status)
     flow_fn = DATA_FLOW_REGISTRY.get(key)
     if flow_fn:
-        result = flow_fn(entry_id)
+        # 风评 -> 审批的派发需要请求号做幂等键，其他流没有这个参数。
+        if flow_fn is flow_02_risk_to_approval:
+            result = flow_fn(entry_id, request_id=request_id)
+        else:
+            result = flow_fn(entry_id)
         if result is not None:
             results.append({"flow": flow_fn.__name__, "result": result})
     return results
@@ -372,3 +524,53 @@ def run_flow_for_action(module: str, entry_id: int, new_status: str) -> list[dic
 def run_flow_07_default_to_blacklist_credit_freeze(repayment_id: int) -> dict[str, Any] | None:
     """独立调用：违约联动黑名单和授信冻结。"""
     return flow_07_default_to_blacklist_credit_freeze(repayment_id)
+
+
+# ---------------------------------------------------------------------------
+# 接续原上报：审批台在风评回执迟到 / 草稿缺失时凭原请求继续处理一次
+# ---------------------------------------------------------------------------
+def resume_risk_dispatch(
+    risk_id: int,
+    request_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """接续一次风评上报派发，返回真正可办理的审批草稿。
+
+    - 已有派发台账：接续同一实际派发（派发编号保持不变），不新建审批。
+    - 派发在、审批草稿缺失：沿用原派发编号补建，不新开派发。
+    - 尚无派发且原上报已复核：按原请求补建派发与草稿。
+    - 尚无派发且原上报未确认：完成原提交（置为已复核）后再派发一次，
+      保证「上报的责任」不丢，且只产生一份可办理的审批。
+
+    审批台只拿到确已生成的审批草稿；风评原任务未经确认前不会被当成审批待办。
+    """
+    store = _get_store()
+    with store.dispatch_lock:
+        risk = store.find("risk_assess", risk_id)
+        if risk is None:
+            return None, f"评估单 {risk_id} 不存在或已归档"
+
+        dispatch = _find_dispatch(risk_id, request_id)
+        if dispatch is not None:
+            approval = store.find("approval", int(dispatch.get("approval_id") or 0))
+            if approval is None:
+                approval = _build_approval_entry(
+                    risk_id, risk, str(dispatch["dispatch_no"]))
+                store.rows("approval").append(approval)
+                dispatch["approval_id"] = approval["id"]
+                dispatch["status"] = "已生成"
+            _remember_request(dispatch, request_id)
+            _stamp_receipt(risk, dispatch, approval)
+            return approval, f"已接续派发 {dispatch['dispatch_no']}"
+
+        # 原上报还没确认（草稿/待复核/已退回）：完成原提交后正式派发一次。
+        if risk.get("status") != "已复核":
+            risk["status"] = "已复核"
+            risk["pending"] = False
+            risk["abnormal"] = False
+
+        approval = flow_02_risk_to_approval(risk_id, request_id=request_id)
+        if approval is None:
+            return None, "原上报尚未确认，暂无实际派发草稿"
+        dispatch = _find_dispatch(risk_id, request_id)
+        receipt = f"已接续派发 {dispatch['dispatch_no']}" if dispatch else "已接续原上报"
+        return approval, receipt

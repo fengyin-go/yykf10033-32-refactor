@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
+from app.schemas import ActionPayload, ActionResult, DispatchPayload, EntryPayload, PageResult
 from app.services import service_for
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
@@ -94,5 +94,18 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    entry, message = service.run_action(
+        entry_id, payload.action.strip(), request_id=payload.request_key())
+    return ActionResult(ok=entry is not None, message=message, entry=entry)
+
+
+@router.post("/{module}/{entry_id}/dispatch", response_model=ActionResult)
+def resume_dispatch(module: str, entry_id: int, payload: DispatchPayload) -> ActionResult:
+    """按原上报接续同一实际派发，返回真正可办理的审批草稿。"""
+    service = require_service(module)
+    if module != "risk_assess":
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY}不产生审批派发")
+    from app.services.data_flow import resume_risk_dispatch
+
+    entry, message = resume_risk_dispatch(entry_id, payload.request_key())
     return ActionResult(ok=entry is not None, message=message, entry=entry)

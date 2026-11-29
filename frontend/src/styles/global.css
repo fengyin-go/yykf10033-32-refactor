@@ -84,3 +84,9 @@ body { margin: 0; background: #f6f8fb; color: #1f2937; }
 .cross-name { display: block; font-size: 13px; font-weight: 600; }
 .cross-value { font-size: 20px; color: var(--brand); }
 .cross-desc { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
+
+/* 上报接续与派发回执 */
+.resume-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; margin-bottom: 12px; background: #fff8e6; border: 1px solid #f0c36d; border-radius: 8px; font-size: 13px; }
+.resume-hint { color: #7a5b16; }
+.resume-msg { color: var(--muted); font-size: 12px; }
+.dispatch-no { color: var(--muted); font-size: 11px; white-space: nowrap; align-self: center; }
